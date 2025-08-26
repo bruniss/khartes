@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
         QCheckBox, QComboBox,
         QDialog, QDialogButtonBox,
         QFileDialog, QFrame,
-        QGridLayout, QGroupBox,
+        QGridLayout, QGroupBox, QFormLayout,
         QHBoxLayout, 
         QLabel, QLineEdit,
         QMainWindow, QMenuBar, QMessageBox,
@@ -1032,6 +1032,13 @@ class MainWindow(QMainWindow):
             "cache_directory": "",
             "use_cache_directory": False,
         },
+        "autoex": {
+            "band_halfwidth": 20,        # pixels
+            "spacing": 25,               # pixels
+            "branch_fallback": True,     # stop at branches if alignment low
+            "align_threshold": 0.6,      # cosine threshold 0..1
+            "center_on_last": True,      # center view on last added point
+        },
     }
 
     # zarr_signal = Signal(str)
@@ -1519,6 +1526,51 @@ class MainWindow(QMainWindow):
         roundness.setHideSkinnyTriangles(False)
         roundness.setMinRoundness(.5)
         vlayout.addWidget(roundness)
+
+        # Auto-extrapolation settings
+        ax_group = QGroupBox("Auto-extrapolation Settings")
+        ax_form = QFormLayout()
+        ax_group.setLayout(ax_form)
+        # Read current values from persisted draw_settings
+        ax_settings = self.draw_settings.get("autoex", {})
+        bw_val = int(ax_settings.get("band_halfwidth", 20))
+        sp_val = int(ax_settings.get("spacing", 25))
+        fb_val = bool(ax_settings.get("branch_fallback", True))
+        th_val = float(ax_settings.get("align_threshold", 0.6))
+
+        bw_spin = QSpinBox()
+        bw_spin.setRange(1, 500)
+        bw_spin.setValue(bw_val)
+        bw_spin.setSuffix(" px")
+        bw_spin.valueChanged.connect(lambda v: self.setDrawSettingsValue("autoex", "band_halfwidth", int(v)))
+        ax_form.addRow("Band half-width:", bw_spin)
+
+        sp_spin = QSpinBox()
+        sp_spin.setRange(2, 1000)
+        sp_spin.setValue(sp_val)
+        sp_spin.setSuffix(" px")
+        sp_spin.valueChanged.connect(lambda v: self.setDrawSettingsValue("autoex", "spacing", int(v)))
+        ax_form.addRow("Point spacing:", sp_spin)
+
+        fb_chk = QCheckBox("Stop at branches if alignment confidence is low")
+        fb_chk.setChecked(fb_val)
+        fb_chk.toggled.connect(lambda v: self.setDrawSettingsValue("autoex", "branch_fallback", bool(v)))
+        ax_form.addRow(fb_chk)
+
+        th_spin = QDoubleSpinBox()
+        th_spin.setRange(0.0, 1.0)
+        th_spin.setSingleStep(0.05)
+        th_spin.setDecimals(2)
+        th_spin.setValue(th_val)
+        th_spin.valueChanged.connect(lambda v: self.setDrawSettingsValue("autoex", "align_threshold", float(v)))
+        ax_form.addRow("Alignment threshold (cosine):", th_spin)
+
+        co_chk = QCheckBox("Center view on last added point after auto-extrapolate")
+        co_chk.setChecked(bool(ax_settings.get("center_on_last", True)))
+        co_chk.toggled.connect(lambda v: self.setDrawSettingsValue("autoex", "center_on_last", bool(v)))
+        ax_form.addRow(co_chk)
+
+        vlayout.addWidget(ax_group)
         vlayout.addStretch()
         self.tab_panel.addTab(panel, "Dev Tools")
 
@@ -3710,4 +3762,3 @@ class MainWindow(QMainWindow):
         # print(key, has_data, int(QThread.currentThreadId()))
         if has_data:
             self.zarr_signal.emit(key)
-

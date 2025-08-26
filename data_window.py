@@ -7,6 +7,7 @@ from PyQt5.QtCore import QPoint, Qt
 import numpy as np
 import numpy.linalg as npla
 import cv2
+from skimage.morphology import skeletonize
 
 from utils import Utils
 from project import ProjectView
@@ -1552,97 +1553,310 @@ class DataWindow(QLabel):
         node_x_in_roi = int(node_pos[self.iIndex] - sx1 - roi_x1)
         node_y_in_roi = int(node_pos[self.jIndex] - sy1 - roi_y1)
 
-        # Find connected components
+        # Compute local tangent direction near the selected node using nearby fragment nodes (fallback to ST)
+        def estimate_tangent_vec():
+            # Try fragment neighbors on this slice first
+            tvec = None
+            try:
+                cur_fv = current_frag
+                pts = self.cur_frag_pts_xyijk
+                fvs = getattr(self, 'cur_frag_pts_fv', None)
+                if pts is not None and fvs is not None and len(fvs) == pts.shape[0]:
+                    # Filter to current fragment view
+                    inds = [i for i, fv in enumerate(fvs) if fv == cur_fv]
+                    if len(inds) >= 2:
+                        fpts_ij = pts[np.array(inds), 2:4].astype(np.float64)
+                        # Convert to ROI coordinates
+                        fpts_ij[:,0] -= (sx1 + roi_x1)
+                        fpts_ij[:,1] -= (sy1 + roi_y1)
+                        # Neighborhood around node
+                        dx = fpts_ij[:,0] - node_x_in_roi
+                        dy = fpts_ij[:,1] - node_y_in_roi
+                        d2 = dx*dx + dy*dy
+                        # Select neighbors within radius
+                        radius2 = (60.0)**2
+                        nb = fpts_ij[d2 > 0]  # exclude the node itself
+                        nb = nb[(nb[:,0]-node_x_in_roi)**2 + (nb[:,1]-node_y_in_roi)**2 <= radius2]
+                        if nb.shape[0] >= 2:
+                            # PCA for principal direction
+                            centered = nb - np.array([[node_x_in_roi, node_y_in_roi]])
+                            cov = centered.T @ centered
+                            # eigenvectors of 2x2 cov; use explicit formula
+                            trace = cov[0,0] + cov[1,1]
+                            det = cov[0,0]*cov[1,1] - cov[0,1]*cov[1,0]
+                            tmp = np.sqrt(max(trace*trace/4 - det, 0.0))
+                            l1 = trace/2 + tmp
+                            # eigenvector for l1
+                            if abs(cov[0,1]) > 1e-12:
+                                v = np.array([l1 - cov[1,1], cov[0,1]], dtype=np.float64)
+                            else:
+                                v = np.array([1.0, 0.0], dtype=np.float64) if cov[0,0] >= cov[1,1] else np.array([0.0, 1.0], dtype=np.float64)
+                            nrm = np.hypot(v[0], v[1])
+                            if nrm > 0:
+                                tvec = v / nrm
+            except Exception as e:
+                print(f"Tangent from neighbors failed: {e}")
+
+            if tvec is not None:
+                return tvec
+
+            # Fallback: Structure tensor in a local patch
+            try:
+                half = 64
+                y0 = max(0, node_y_in_roi - half)
+                y1 = min(roi.shape[0], node_y_in_roi + half + 1)
+                x0 = max(0, node_x_in_roi - half)
+                x1 = min(roi.shape[1], node_x_in_roi + half + 1)
+                patch = roi[y0:y1, x0:x1].astype(np.float64) / 65535.0
+                st = ST(patch)
+                st.computeEigens()
+                py = node_y_in_roi - y0
+                px = node_x_in_roi - x0
+                py = min(max(0, py), patch.shape[0]-1)
+                px = min(max(0, px), patch.shape[1]-1)
+                vv = st.vector_v[py, px]  # x,y order
+                v = np.array([vv[0], vv[1]], dtype=np.float64)
+                nrm = np.hypot(v[0], v[1])
+                if nrm > 0:
+                    tvec = v / nrm
+            except Exception as e:
+                print(f"Tangent from ST failed: {e}")
+                tvec = None
+            return tvec
+
+        tvec = estimate_tangent_vec()
+        if tvec is None:
+            return
+        # Normalize and build normal
+        tvec = tvec.astype(np.float64)
+        tn = np.hypot(tvec[0], tvec[1])
+        if tn == 0:
+            return
+        tvec /= tn
+        # Travel-aligned tangent (flip for leftward extrapolation)
+        tdir = tvec if (sign > 0) else -tvec
+        nvec = np.array([-tvec[1], tvec[0]], dtype=np.float64)
+
+        # Build side-and-band mask in ROI space (operate only on travel side, narrow band around tangent)
+        axset = getattr(self.window, 'draw_settings', {}).get('autoex', {})
+        yy, xx = np.indices(roi.shape, dtype=np.float64)
+        px = xx - float(node_x_in_roi)
+        py = yy - float(node_y_in_roi)
+        d_tan = px * tvec[0] + py * tvec[1]
+        d_nrm = np.abs(px * nvec[0] + py * nvec[1])
+        band_half = float(axset.get('band_halfwidth', 20.0))
+        side_ok = (d_tan >= 0.0) if (sign > 0) else (d_tan <= 0.0)
+        band_ok = (d_nrm <= band_half)
+        side_band_mask = side_ok & band_ok
+
+        # Threshold and isolate component only within side+band
         binary_roi = (roi > 32768).astype(np.uint8)
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-            binary_roi, connectivity=8)
-        
-        target_label = labels[node_y_in_roi, node_x_in_roi]
+        masked = (binary_roi.astype(bool) & side_band_mask)
+
+        # If masking removed the node pixel, relax band to just side
+        if not masked[node_y_in_roi, node_x_in_roi]:
+            masked = (binary_roi.astype(bool) & side_ok)
+
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(masked.astype(np.uint8), connectivity=8)
+        target_label = labels[node_y_in_roi, node_x_in_roi] if 0 <= node_y_in_roi < labels.shape[0] and 0 <= node_x_in_roi < labels.shape[1] else 0
         if target_label == 0:
             return
-            
-        # Get component mask and contour
         component_mask = (labels == target_label)
-        contours, _ = cv2.findContours(component_mask.astype(np.uint8), 
-                                    cv2.RETR_EXTERNAL, 
-                                    cv2.CHAIN_APPROX_NONE)
-        if not contours:
-            return
-        
-        contour = max(contours, key=cv2.contourArea)
-        points = contour.squeeze()
-        
-        if len(points.shape) < 2:
-            return
-        
-        # Filter points based on direction
-        if sign > 0:  # right bracket ]
-            points = points[points[:,0] > node_x_in_roi]
-            end_x = roi_x2 - roi_x1
-        else:  # left bracket [
-            points = points[points[:,0] < node_x_in_roi]
-            end_x = 0
-        
-        if len(points) == 0:
+        if component_mask.sum() == 0:
             return
 
-        # Define point spacing and selection
-        spacing = 25
-        selected_points = []
-        window = 5  # Window for averaging y coordinates
-        last_point = np.array([node_x_in_roi, node_y_in_roi])
-        
-        # Create evenly spaced points
-        x_coords = np.linspace(node_x_in_roi, end_x, max(2, int(abs(end_x - node_x_in_roi) / spacing)))
-        
+        # Optional: downsample by 2 for speed, keep track of node position in ds coords
+        ds_factor = 2
+        ds_interp = cv2.INTER_NEAREST
+        comp_ds = cv2.resize(component_mask.astype(np.uint8), (component_mask.shape[1]//ds_factor, component_mask.shape[0]//ds_factor), interpolation=ds_interp).astype(bool)
+        node_x_ds = int(round(node_x_in_roi / ds_factor))
+        node_y_ds = int(round(node_y_in_roi / ds_factor))
+        if node_x_ds < 0 or node_x_ds >= comp_ds.shape[1] or node_y_ds < 0 or node_y_ds >= comp_ds.shape[0]:
+            return
+
+        # 2D skeletonization of the target component (downsampled)
+        skel = skeletonize(comp_ds.astype(bool))
+        if skel is None or skel.sum() == 0:
+            return
+
+        # Utilities for walking the skeleton
+        def neighbors8(y, x, img):
+            ys = range(max(0, y-1), min(img.shape[0], y+2))
+            xs = range(max(0, x-1), min(img.shape[1], x+2))
+            for yy in ys:
+                for xx in xs:
+                    if yy == y and xx == x:
+                        continue
+                    if img[yy, xx]:
+                        yield (yy, xx)
+
+        def degree(y, x, img):
+            return sum(1 for _ in neighbors8(y, x, img))
+
+        # Find nearest skeleton pixel to the node (downsampled coords)
+        sk_y, sk_x = np.nonzero(skel)
+        if len(sk_y) == 0:
+            return
+        # Prefer a start on the forward side (projection >= 0 along tdir)
+        fproj = (sk_x - node_x_ds) * tdir[0] + (sk_y - node_y_ds) * tdir[1]
+        forward_mask = (fproj >= 0)
+        if forward_mask.any():
+            # among forward candidates, choose nearest
+            dists = (sk_y - node_y_ds)**2 + (sk_x - node_x_ds)**2
+            dists[~forward_mask] = 1e18
+        else:
+            # fallback: pick nearest anywhere
+            dists = (sk_y - node_y_ds)**2 + (sk_x - node_x_ds)**2
+        start_idx = int(np.argmin(dists))
+        cur = (int(sk_y[start_idx]), int(sk_x[start_idx]))
+
+        # Walk along skeleton in travel direction; at junctions, prune to branch closest to tangent
+        path = [cur]
+        prev = None
+        dir_sign = 1 if (sign > 0) else -1
+        max_iters = skel.shape[0] * skel.shape[1]
+        iters = 0
+        while iters < max_iters:
+            iters += 1
+            nbrs = [p for p in neighbors8(cur[0], cur[1], skel) if p != prev]
+            if len(nbrs) == 0:
+                break
+            if len(nbrs) == 1:
+                # ensure we only move forward along tangent
+                ny, nx = nbrs[0]
+                vx = float(nx - cur[1])
+                vy = float(ny - cur[0])
+                step_len = max(1e-6, np.hypot(vx, vy))
+                cosang = (vx * tdir[0] + vy * tdir[1]) / step_len
+                if cosang <= 0:
+                    break
+                nxt = nbrs[0]
+            else:
+                # Prefer neighbor most aligned with tangent direction
+                best = None
+                best_score = -1e9
+                best_cos = -1.0
+                for (ny, nx) in nbrs:
+                    vx = float(nx - cur[1])
+                    vy = float(ny - cur[0])
+                    step_len = max(1e-6, np.hypot(vx, vy))
+                    cosang = (vx * tdir[0] + vy * tdir[1]) / step_len
+                    # dot with tangent; apply sign to pick forward direction
+                    score = cosang
+                    # de-prioritize steps that go backwards along tangent
+                    if score <= 0:
+                        score -= 1.0
+                    if score > best_score:
+                        best_score = score
+                        best = (ny, nx)
+                        best_cos = cosang
+                # Fallback: if alignment confidence is low, stop at this branch
+                axset_fb = getattr(self.window, 'draw_settings', {}).get('autoex', {})
+                if bool(axset_fb.get('branch_fallback', True)):
+                    align_thresh = float(axset_fb.get('align_threshold', 0.6))
+                    forward_ok = (best_cos) > 0
+                    if (best_cos < align_thresh) or (not forward_ok):
+                        break
+                nxt = best if best is not None else nbrs[0]
+            prev = cur
+            cur = nxt
+            path.append(cur)
+            # If we've gone out of bounds, stop
+            if cur[1] <= 0 or cur[1] >= skel.shape[1]-1 or cur[0] <= 0 or cur[0] >= skel.shape[0]-1:
+                break
+
+        if len(path) < 2:
+            return
+
+        # Sample points along the path at regular spacing; skip the first (existing node)
+        spacing = float(getattr(self.window, 'draw_settings', {}).get('autoex', {}).get('spacing', 25))  # pixels in original ROI space
+        spacing_ds = max(2.0, spacing / ds_factor)
+        # Build cumulative distances from node position along path
+        # Use sub-ROI coordinates; convert to global when adding
+        # Start from the closest skeleton pixel to the node
+        cumdist = [0.0]
+        for i in range(1, len(path)):
+            y0, x0 = path[i-1]
+            y1, x1 = path[i]
+            segd = float(np.hypot(y1 - y0, x1 - x0))
+            cumdist.append(cumdist[-1] + segd)
+
+        # Determine where to sample
+        samples = []
+        next_d = float(spacing_ds)
+        i = 1
+        while i < len(path) and next_d <= cumdist[-1] + 1e-6:
+            # advance to segment containing next_d
+            while i < len(path) and cumdist[i] < next_d:
+                i += 1
+            if i >= len(path):
+                break
+            # interpolate along segment i-1 -> i
+            y0, x0 = path[i-1]
+            y1, x1 = path[i]
+            seg_start = cumdist[i-1]
+            seg_len = max(1e-6, cumdist[i] - seg_start)
+            t = (next_d - seg_start) / seg_len
+            yi = y0 + t * (y1 - y0)
+            xi = x0 + t * (x1 - x0)
+            # Enforce forward progression along tangent
+            fwd = ( (xi - node_x_ds) * tdir[0] + (yi - node_y_ds) * tdir[1] )
+            if fwd > 0:
+                samples.append((yi, xi))
+            next_d += spacing_ds
+
+        if not samples:
+            return
+
+        # Prepare existing points on this slice to avoid near-duplicates
+        existing_roi_pts = []
+        try:
+            fvs = getattr(self, 'cur_frag_pts_fv', None)
+            pts = self.cur_frag_pts_xyijk
+            if pts is not None and fvs is not None and len(fvs) == pts.shape[0]:
+                for idx, fv in enumerate(fvs):
+                    if fv != current_frag:
+                        continue
+                    pt_pos = pts[idx, 2:5]
+                    ex = float(pt_pos[self.iIndex] - sx1 - roi_x1)
+                    ey = float(pt_pos[self.jIndex] - sy1 - roi_y1)
+                    existing_roi_pts.append((ex, ey))
+        except Exception:
+            pass
+
+        # Add the sampled points as fragment nodes
         zsurf_update = self.window.live_zsurf_update
         self.window.setLiveZsurfUpdate(False)
-
-        # Add points along the contour at regular intervals
-        spacing = 25
-        selected_points = []
-        window = 5  # Window for averaging y coordinates
-        last_point = np.array([node_x_in_roi, node_y_in_roi])
-        
-        x_coords = np.linspace(node_x_in_roi, end_x, max(2, int(abs(end_x - node_x_in_roi) / spacing)))
-        
-        for i, x in enumerate(x_coords):
-            try:
-                # Skip the first point since it would overlap with existing node
-                if i == 0:
-                    continue
-                    
-                nearby = points[np.abs(points[:,0] - x) < window]
-                if len(nearby) == 0:
-                    continue
-                        
-                y = np.mean(nearby[:,1])
-                new_point = np.array([x, y])
-                
-                if len(selected_points) > 0:
-                    # Skip if too close to previous point
-                    if np.linalg.norm(new_point - last_point) < 10:
+        last_tijk_added = None
+        try:
+            for (yy, xx) in samples:
+                # Convert downsampled ROI coords -> original ROI -> global ij
+                roi_x = xx * ds_factor
+                roi_y = yy * ds_factor
+                # Skip if too close to existing points on this slice
+                if existing_roi_pts:
+                    # require a minimum distance of half spacing
+                    min_d2 = min((roi_x - ex)**2 + (roi_y - ey)**2 for (ex, ey) in existing_roi_pts)
+                    if min_d2 < (0.5 * spacing)**2:
                         continue
-                            
-                # Convert ROI coordinates back to global coordinates
-                global_x = new_point[0] + roi_x1 + sx1
-                global_y = new_point[1] + roi_y1 + sy1
-                tijk = tuple(self.ijToTijk((global_x, global_y)))
-
-                # Add point the same way a user would - just pass tijk
+                gi = roi_x + roi_x1 + sx1  # x index in data coords
+                gj = roi_y + roi_y1 + sy1  # y index in data coords
+                tijk = tuple(self.ijToTijk((gi, gj)))
                 self.addPoint(tijk)
-                last_point = new_point
-                selected_points.append(new_point)
-
-            except (IndexError, ValueError) as e:
-                print(f"Warning: Skipping point due to mesh update: {str(e)}")
-                continue
-
-        self.window.setLiveZsurfUpdate(zsurf_update)
-        mpt = self.mapFromGlobal(QCursor.pos())
-        mxy = (mpt.x(), mpt.y())
-        self.setNearbyTiffAndNode(mxy)
-        self.window.drawSlices()
+                last_tijk_added = tijk
+        except (IndexError, ValueError) as e:
+            print(f"Warning: Skipping point due to mesh update: {str(e)}")
+        finally:
+            self.window.setLiveZsurfUpdate(zsurf_update)
+            mpt = self.mapFromGlobal(QCursor.pos())
+            mxy = (mpt.x(), mpt.y())
+            self.setNearbyTiffAndNode(mxy)
+            # Optionally center view on last point added
+            if last_tijk_added is not None:
+                axset_center = getattr(self.window, 'draw_settings', {}).get('autoex', {})
+                if bool(axset_center.get('center_on_last', True)):
+                    self.setIjkTf(last_tijk_added)
+            self.window.drawSlices()
 
     def drawScaleBar(self, outrgbx, alpha=65535):
         pixPerMm = 1000./self.volume_view.volume.apparentVoxelSize
