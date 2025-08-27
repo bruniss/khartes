@@ -1518,16 +1518,22 @@ class MainWindow(QMainWindow):
         label = QLabel("Settings will not be retained after you exit")
         ivlayout.addWidget(label)
         vlayout.addLayout(ivlayout)
-        # hlayout = QHBoxLayout()
-        # label = "Z interpolation:"
+
+        # Arrange controls in two columns: left = interpolation + skinny triangles,
+        # right = auto-extrapolation settings
+        top_row = QHBoxLayout()
+        left_col = QVBoxLayout()
+        # Z interpolation
         interp = ZInterpolationSetter(self)
-        vlayout.addWidget(interp)
+        left_col.addWidget(interp)
+        # Skinny border triangles
         roundness = RoundnessSetter(self)
         roundness.setHideSkinnyTriangles(False)
         roundness.setMinRoundness(.5)
-        vlayout.addWidget(roundness)
+        left_col.addWidget(roundness)
+        left_col.addStretch()
 
-        # Auto-extrapolation settings
+        # Auto-extrapolation settings (right column)
         ax_group = QGroupBox("Auto-extrapolation Settings")
         ax_form = QFormLayout()
         ax_group.setLayout(ax_form)
@@ -1570,7 +1576,10 @@ class MainWindow(QMainWindow):
         co_chk.toggled.connect(lambda v: self.setDrawSettingsValue("autoex", "center_on_last", bool(v)))
         ax_form.addRow(co_chk)
 
-        vlayout.addWidget(ax_group)
+        # Add columns to the top row
+        top_row.addLayout(left_col)
+        top_row.addWidget(ax_group, 1)
+        vlayout.addLayout(top_row)
         vlayout.addStretch()
         self.tab_panel.addTab(panel, "Dev Tools")
 
