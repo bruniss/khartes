@@ -22,6 +22,7 @@ class DataWindow(QLabel):
     def __init__(self, window, axis):
         super(DataWindow, self).__init__()
         self.window = window
+        # self.setFocusPolicy(Qt.NoFocus)
 
         self.setAutoFillBackground(True)
         palette = self.palette()
@@ -600,6 +601,10 @@ class DataWindow(QLabel):
         self.window.setStatusText("")
         self.window.setCursorPosition(None, None)
         self.checkCursor()
+        self.clearFocus()
+
+    def enterEvent(self, e):
+        self.setFocus()
 
     def checkCursor(self):
         # if leaving:
@@ -982,7 +987,9 @@ class DataWindow(QLabel):
                 return
             tfijk = list(tfst)
             z = self.volume_view.zoom
-            tfijk[self.axis] += int(.5*(d+1)/z)
+            scroll_step = self.window.getScrollStepSize()
+            tfijk[self.axis] += int(d*scroll_step)
+            # tfijk[self.axis] += int(.5*(d+1)/z)
             # print(d)
             self.setTf(tfijk)
         else:

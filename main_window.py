@@ -37,6 +37,7 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import (
         # QAction, 
         QGuiApplication,
+        QKeySequence,
         QPainter, QPalette, QColor, QCursor, QIcon, QPixmap, QImage)
 
 from PyQt5.QtSvg import QSvgRenderer
@@ -445,6 +446,27 @@ class RetriangulateActiveFragmentButton(QPushButton):
     def onButtonClicked(self, s):
         self.main_window.retriangulateActiveFragment()
 
+class RecenterActiveFragmentButton(QPushButton):
+    def __init__(self, main_window, parent=None):
+        super(RecenterActiveFragmentButton, self).__init__("Recenter", parent)
+        self.main_window = main_window
+        self.setStyleSheet("QPushButton { %s; padding: 5; }"%self.main_window.highlightedBackgroundStyle())
+        self.setEnabled(False)
+        self.setToolTip("Re-center the currently active segment")
+        self.clicked.connect(self.onButtonClicked)
+
+    def onButtonClicked(self, s):
+        # print("calling recenter")
+        self.main_window.recenterActiveFragment()
+
+    '''
+    def focusInEvent(self, event):
+        print("recenter focus in", event.reason())
+
+    def focusOutEvent(self, event):
+        print("recenter focus out", event.reason())
+    '''
+
 class MoveActiveFragmentAlongZButton(QPushButton):
     def __init__(self, main_window, text, step, parent=None):
         super(MoveActiveFragmentAlongZButton, self).__init__(text, parent)
@@ -765,6 +787,63 @@ class ZarrMaxWindowWidthEditor(QWidget):
         else:
             self.edit.setStyleSheet("QLineEdit { color: red }")
 
+class ScrollStepSize(QWidget):
+    def __init__(self, main_window, parent=None):
+        super(ScrollStepSize, self).__init__(parent)
+        self.main_window = main_window
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0,0,0,0)
+        self.setLayout(layout)
+        self.edit = QLineEdit()
+        fm = self.edit.fontMetrics()
+        w = 7*fm.horizontalAdvance('0')
+        self.edit.setFixedWidth(w)
+        self.edit.editingFinished.connect(self.onEditingFinished)
+        self.edit.textEdited.connect(self.onTextEdited)
+        layout.addWidget(self.edit)
+        # label = QLabel("Zarr cache size (Gb)")
+        label = QLabel("Scroll-wheel step size")
+        layout.addWidget(label)
+        layout.addStretch()
+        self.setting = "scroll_step"
+        self.param = "step_size"
+        self.setToScrollStepSize()
+        main_window.draw_settings_widgets[self.setting][self.param] = self
+
+    def setToScrollStepSize(self):
+        scroll_step_size = self.main_window.draw_settings[self.setting][self.param]
+        txt = self.floatToText(scroll_step_size)
+        self.edit.setText(txt)
+        self.onTextEdited(txt)
+
+    def floatToText(self, value):
+        return "%.2f"%value
+
+    def onEditingFinished(self):
+        txt = self.edit.text()
+        valid, step_size = self.parseText(txt)
+        # print("oef", valid, step_size)
+        if valid:
+            self.main_window.setScrollStepSize(step_size)
+
+    def parseText(self, txt):
+        valid = True
+        f = 0
+        try:
+            f = float(txt)
+        except:
+            valid = False
+        if f < .001:
+            valid = False
+        return valid, f
+
+    def onTextEdited(self, txt):
+        valid, f = self.parseText(txt)
+        # print("ote", valid)
+        if valid:
+            self.edit.setStyleSheet("")
+        else:
+            self.edit.setStyleSheet("QLineEdit { color: red }")
 
 class ZarrMaxCacheGb(QWidget):
     def __init__(self, main_window, parent=None):
@@ -801,7 +880,7 @@ class ZarrMaxCacheGb(QWidget):
     def onEditingFinished(self):
         txt = self.edit.text()
         valid, mem_gb = self.parseText(txt)
-        print("oef", valid, mem_gb, self.warned)
+        # print("oef", valid, mem_gb, self.warned)
         if valid:
             warned = self.warned
             if not warned:
@@ -1023,6 +1102,9 @@ class MainWindow(QMainWindow):
         },
         "shift_clicks": {
             "count": 1,
+        },
+        "scroll_step": {
+            "step_size": 1.0,
         },
         "zarr": {
             "max_cache_size_gb": 24,
@@ -1457,10 +1539,12 @@ class MainWindow(QMainWindow):
         # af_layout = QHBoxLayout()
         # active_frame.setLayout(af_layout)
 
-        self.retriang_frag = RetriangulateActiveFragmentButton(self)
-        hlayout.addWidget(self.retriang_frag)
+        # self.retriang_frag = RetriangulateActiveFragmentButton(self)
+        # hlayout.addWidget(self.retriang_frag)
         self.reparam_frag = ReparameterizeActiveFragmentButton(self)
         hlayout.addWidget(self.reparam_frag)
+        self.recenter_frag = RecenterActiveFragmentButton(self)
+        hlayout.addWidget(self.recenter_frag)
         self.copy_frag = CopyActiveFragmentButton(self)
         hlayout.addWidget(self.copy_frag)
         self.delete_frag = DeleteActiveFragmentButton(self)
@@ -1881,12 +1965,27 @@ class MainWindow(QMainWindow):
         more_layout.addWidget(zmww)
         zmcs = ZarrMaxCacheGb(self)
         more_layout.addWidget(zmcs)
+        sss = ScrollStepSize(self)
+        more_layout.addWidget(sss)
 
         hlayout.addStretch()
         # fragment_layout = QVBoxLayout()
         # fragment_layout.addWidget(QLabel("Fragment View"))
 
         self.tab_panel.addTab(panel, "Settings")
+
+    def getGijkfAsText(self):
+        otxt = ""
+        if self.project_view is None:
+            return otxt
+        vv = self.project_view.cur_volume_view
+        if vv is None:
+            return otxt
+        ijktf = vv.ijktf
+        # print("ijktf", ijktf)
+        gijkf = vv.transposedIjkToGlobalPosition(ijktf)
+        otxt = "%g, %g, %g"%(gijkf[0], gijkf[1], gijkf[2])
+        return otxt
 
     # gijk is a numpy array
     def recenterCurrentVolume(self, gijk):
@@ -2040,7 +2139,8 @@ class MainWindow(QMainWindow):
         self.export_mesh_action.setEnabled(active)
         self.copy_frag.setEnabled(active)
         self.reparam_frag.setEnabled(active)
-        self.retriang_frag.setEnabled(active)
+        # self.retriang_frag.setEnabled(active)
+        self.recenter_frag.setEnabled(active)
         self.delete_frag.setEnabled(active)
         '''
         self.move_frag_up.setEnabled(active)
@@ -2344,6 +2444,34 @@ class MainWindow(QMainWindow):
         cvv = self.project_view.cur_volume_view
         # Force recalculation of stxytf in GLDataWindow
         cvv.stxytf = None
+        self.drawSlices()
+
+    def recenterActiveFragment(self):
+        pv = self.project_view
+        if pv is None:
+            print("Warning, cannot recenter segment without project")
+            return
+        mfv = pv.mainActiveFragmentView(unaligned_ok=True)
+        if mfv is None:
+            # this should never be reached; button should be
+            # inactive in this case
+            print("No currently active segment")
+            return
+        cvv = self.project_view.cur_volume_view
+        if cvv is None:
+            print("raf cvv is none")
+            return
+        if len(mfv.vpoints) == 0:
+            print("raf no mfv points")
+            return
+        idx = mfv.indexOfNodeNearCenter()
+        if idx < 0:
+            print("raf no node found")
+            return
+        ijk0 = mfv.vpoints[idx][:3]
+        st0 = mfv.stpoints[idx][:3]
+        cvv.setIjkTf(ijk0)
+        cvv.setStxyTf(st0)
         self.drawSlices()
 
     def renameFragment(self, frag, name):
@@ -3632,18 +3760,41 @@ class MainWindow(QMainWindow):
             self.live_zsurf_update_button.setChecked(self.live_zsurf_update)
         elif e.modifiers() == Qt.ControlModifier and e.key() == Qt.Key_S:
             self.onSaveProjectButtonClick(True)
+            '''
+        elif e.matches(QKeySequence.Copy):
+            print("copy sequence")
+            txt = self.getGijkfAsText()
+            print("qks txt", txt)
+            clipboard = QGuiApplication.clipboard()
+            clipboard.setText(txt)
+            '''
+        # Note that on Windows, when starting khartes from
+        # a console, ctrl-c is not always passed to the key
+        # event handler.
         elif e.key() == Qt.Key_C:
+            # ctrl-c is sometimes passed
             if e.modifiers() == Qt.ControlModifier:
+                # set clipboard based on status line
                 clipboard = QGuiApplication.clipboard()
                 clipboard.setText(self.status_bar.currentMessage())
+            # alt-c always is passed
+            elif e.modifiers() == Qt.AltModifier:
+                # set clipboard based on slice axes
+                txt = self.getGijkfAsText()
+                clipboard = QGuiApplication.clipboard()
+                clipboard.setText(txt)
             else:
-                # print("ttcv")
                 self.toggleTrackingCursorsVisible()
             w = QApplication.widgetAt(QCursor.pos())
             method = getattr(w, "dwKeyPressEvent", None)
             if w != self and method is not None:
                 w.dwKeyPressEvent(e)
             self.drawSlices()
+        # alternative if ctrl-c is unreliable
+        elif e.key() == Qt.Key_X and e.modifiers() == Qt.ControlModifier:
+            # set clipboard based on status line
+            clipboard = QGuiApplication.clipboard()
+            clipboard.setText(self.status_bar.currentMessage())
         elif e.key() == Qt.Key_V and e.modifiers() != Qt.ControlModifier:
             self.toggleFragmentVisibility()
             w = QApplication.widgetAt(QCursor.pos())
@@ -3717,6 +3868,13 @@ class MainWindow(QMainWindow):
             return
         self.project_view.project.setVoxelSizeUm(size)
         self.drawSlices()
+
+    def getScrollStepSize(self):
+        return self.draw_settings["scroll_step"]["step_size"]
+
+    def setScrollStepSize(self, scroll_step_size):
+        print("scroll step size", scroll_step_size)
+        self.setDrawSettingsValue("scroll_step", "step_size", scroll_step_size)
 
     def setZarrMaxCacheSize(self, size_gb, show_warning):
         print("cache size", size_gb, show_warning)

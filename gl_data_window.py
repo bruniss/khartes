@@ -41,6 +41,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import (
         QFileInfo,
         QPointF,
+        Qt,
         QSize,
         QTimer,
         )
@@ -77,7 +78,7 @@ class GLDataWindow(DataWindow):
         self.main_active_fragment_view = None
 
     def drawSlice(self):
-        self.window.setFocus()
+        # self.window.setFocus()
         self.glw.update()
         if self.volume_view is not None:
             pv = self.window.project_view
@@ -1405,6 +1406,7 @@ class GLDataWindowChild(QOpenGLWidget):
         self.colormap_textures = {}
         self.prev_pv = None
         self.painting_slice = False
+        self.setFocusPolicy(Qt.NoFocus)
 
         # synchronous mode is said to be much slower
         # self.logging_mode = QOpenGLDebugLogger.SynchronousLogging
@@ -1937,6 +1939,24 @@ OSError: exception: stack overflow
         msid = nonzeros[:,3]
         lsid = nonzeros[:,4]
         trglid = msid*65536 + lsid
+        maxid = 100000000
+        sh = np.sum(trglid > maxid)
+        sm = np.sum(trglid < 0)
+        if sh > 0 or sm > 0:
+            xx = self.xyfvs
+            print("trglid out of range", xx.shape, xx.dtype, sh, sm)
+            print("axis", self.gldw.axis)
+            if len(lsid) > 0:
+                print("lsid", lsid.min(), lsid.max())
+            if len(msid) > 0:
+                print("msid", msid.min(), msid.max())
+
+        # This line is to prevent a crash that some users
+        # have encountered.  I haven't been able to reproduce
+        # the crash, so I don't know how to fix whatever 
+        # the root cause is.
+        trglid[trglid > maxid] = 0
+
         self.xyfvs[:,3] = trglid
         # print("nz", nonzeros.shape, self.xyfvs.shape)
 
